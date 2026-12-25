@@ -3,15 +3,18 @@
  * Production-minded ESP32-S3 telemetry & guardrailed control node.
  *
  * Design goals:
- *  - Fixed-size ring buffers (zero heap fragmentation in telemetry loops)
+ *  - Fixed-size ring buffer for sample history (/api/history)
  *  - Bearer token authentication + basic per-client rate limiting
- *  - Health & observability endpoint (/health) for local/MCP consumers
+ *  - Health & observability endpoint (/api/health) for local/MCP consumers
  *  - Clean separation of read-only telemetry (/api/telemetry) and allowlisted actions (/api/control)
+ *
+ * Requires ArduinoJson 7 (install via Library Manager).
  */
 
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DHT.h>
+#include <ArduinoJson.h>
 #include <time.h>
 
 // ============================================================================
@@ -23,14 +26,13 @@ static const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 // Bearer token for /api/* endpoints (empty string disables auth - NOT recommended)
 static const char* API_BEARER_TOKEN = "CHANGE_ME_STRONG_TOKEN";
 
-// Optional local NTP sync (CET/CEST baseline; tune TZ for your region)
-static const char* NTP_SERVER          = "pool.ntp.org";
-static const long  GMT_OFFSET_SEC      = 3600;
-static const int   DAYLIGHT_OFFSET_SEC = 3600;
+// NTP sync, Swedish time with automatic DST
+static const char* NTP_SERVER = "pool.ntp.org";
+static const char* TZ_RULE    = "CET-1CEST,M3.5.0,M10.5.0/3";
 
 // Hardware pins
 static constexpr int DHT_PIN      = 4;
-static constexpr int STATUS_LED   = 2;     // Adjust to your board's LED pin if used
+static constexpr int STATUS_LED   = 2;     // Check your board: many S3 boards have an RGB LED on 48 or 38
 static constexpr uint8_t DHT_TYPE = DHT11;
 
 // Timing & limits
@@ -47,7 +49,7 @@ DHT dht(DHT_PIN, DHT_TYPE);
 WebServer server(80);
 
 struct Sample {
-  uint32_t epochSec;
+  uint32_t epochSec;  // 0 = clock not yet synced
   float tempC;
   float humPct;
   bool valid;
@@ -68,6 +70,7 @@ static float lastTempC = NAN;
 static float lastHumPct = NAN;
 static float minTempC = 999.0f;
 static float maxTempC = -999.0f;
+static unsigned long lastGoodMs = 0;
 static uint32_t sensorErrors = 0;
 static unsigned long lastSensorMs = 0;
 static bool alertLedEnabled = false;
@@ -89,6 +92,7 @@ bool constantTimeEquals(const String& a, const String& b) {
 bool isAuthorized() {
   String token(API_BEARER_TOKEN);
   if (token.length() == 0) return true;
+  if (token == "CHANGE_ME_STRONG_TOKEN") return false; // refuse the public default
   if (!server.hasHeader("Authorization")) return false;
 
   String header = server.header("Authorization");
@@ -103,6 +107,7 @@ bool isAuthorized() {
 bool allowRateLimit(IPAddress clientIp) {
   unsigned long now = millis();
   int freeSlot = -1;
+  int oldest = 0;
 
   for (int i = 0; i < 8; i++) {
     if (buckets[i].active && buckets[i].ip == clientIp) {
@@ -120,9 +125,12 @@ bool allowRateLimit(IPAddress clientIp) {
     if (!buckets[i].active && freeSlot == -1) {
       freeSlot = i;
     }
+    if (now - buckets[i].windowStartMs > now - buckets[oldest].windowStartMs) {
+      oldest = i;
+    }
   }
 
-  int slot = (freeSlot != -1) ? freeSlot : 0;
+  int slot = (freeSlot != -1) ? freeSlot : oldest;
   buckets[slot] = {clientIp, now, 1, true};
   return true;
 }
@@ -148,7 +156,11 @@ bool guardApiRequest() {
 uint32_t currentEpoch() {
   time_t now;
   time(&now);
-  return (now > 1700000000) ? static_cast<uint32_t>(now) : (millis() / 1000);
+  return (now > 1700000000) ? static_cast<uint32_t>(now) : 0;
+}
+
+bool readingIsFresh() {
+  return !isnan(lastTempC) && (millis() - lastGoodMs < 3 * SENSOR_INTERVAL_MS);
 }
 
 void pushSample(float t, float h, bool valid) {
@@ -169,6 +181,7 @@ void pollSensor() {
 
   lastHumPct = rawH + HUM_OFFSET_PC;
   lastTempC  = rawT + TEMP_OFFSET_C;
+  lastGoodMs = millis();
 
   if (lastTempC < minTempC) minTempC = lastTempC;
   if (lastTempC > maxTempC) maxTempC = lastTempC;
@@ -238,13 +251,16 @@ async function refresh() {
   $("raw").textContent = JSON.stringify({ health: hlth, telemetry: tel }, null, 2);
 }
 async function toggleLed() {
+  const cur = await fetch("/api/health", { headers: hdrs() });
+  if (!cur.ok) { $("raw").textContent = `Auth/Error: ${cur.status}`; return; }
+  const { alert_led } = await cur.json();
   const res = await fetch("/api/control", {
     method: "POST",
     headers: hdrs(),
-    body: JSON.stringify({ action: "toggle_alert_led" })
+    body: JSON.stringify({ action: "set_alert_led", state: !alert_led })
   });
   $("raw").textContent = await res.text();
-  refresh();
+  await refresh();
 }
 $("refresh").onclick = () => refresh().catch(e => $("raw").textContent = e.message);
 $("toggleLed").onclick = () => toggleLed().catch(e => $("raw").textContent = e.message);
@@ -277,34 +293,79 @@ void handleHealth() {
 void handleTelemetry() {
   if (!guardApiRequest()) return;
 
-  bool valid = !isnan(lastTempC) && !isnan(lastHumPct);
-  char buf[320];
-  snprintf(
-    buf, sizeof(buf),
-    "{\"valid\":%s,\"temperature_c\":%.2f,\"humidity_pct\":%.2f,\"min_temp_c\":%.2f,\"max_temp_c\":%.2f,\"ring_samples\":%u}",
-    valid ? "true" : "false",
-    valid ? lastTempC : 0.0f,
-    valid ? lastHumPct : 0.0f,
-    (minTempC < 900.0f) ? minTempC : 0.0f,
-    (maxTempC > -900.0f) ? maxTempC : 0.0f,
-    static_cast<unsigned>(ringCount)
-  );
-  server.send(200, "application/json", buf);
+  JsonDocument doc;
+  bool valid = readingIsFresh();
+  doc["valid"] = valid;
+  if (valid) {
+    doc["temperature_c"] = lastTempC;
+    doc["humidity_pct"]  = lastHumPct;
+  } else {
+    doc["temperature_c"] = nullptr;
+    doc["humidity_pct"]  = nullptr;
+  }
+  if (minTempC < 900.0f) {
+    doc["min_temp_c"] = minTempC;
+    doc["max_temp_c"] = maxTempC;
+  }
+  doc["ring_samples"] = ringCount;
+
+  String out;
+  serializeJson(doc, out);
+  server.send(200, "application/json", out);
+}
+
+// Oldest first. Sent in chunks to avoid building one large String.
+void handleHistory() {
+  if (!guardApiRequest()) return;
+
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  server.sendContent("{\"samples\":[");
+
+  size_t start = (ringHead + RING_CAPACITY - ringCount) % RING_CAPACITY;
+  for (size_t i = 0; i < ringCount; i++) {
+    const Sample& s = ringBuf[(start + i) % RING_CAPACITY];
+
+    char ts[16] = "null";
+    if (s.epochSec > 0) {
+      snprintf(ts, sizeof(ts), "%lu", static_cast<unsigned long>(s.epochSec));
+    }
+
+    char item[96];
+    if (s.valid) {
+      snprintf(item, sizeof(item), "%s{\"ts\":%s,\"temperature_c\":%.2f,\"humidity_pct\":%.2f}",
+               i ? "," : "", ts, s.tempC, s.humPct);
+    } else {
+      snprintf(item, sizeof(item), "%s{\"ts\":%s,\"temperature_c\":null,\"humidity_pct\":null}",
+               i ? "," : "", ts);
+    }
+    server.sendContent(item);
+  }
+
+  server.sendContent("]}");
+  server.sendContent(""); // end of chunked response
 }
 
 void handleControl() {
   if (!guardApiRequest()) return;
 
-  String body = server.arg("plain");
-  if (body.indexOf("\"toggle_alert_led\"") >= 0) {
-    alertLedEnabled = !alertLedEnabled;
+  JsonDocument doc;
+  if (deserializeJson(doc, server.arg("plain"))) {
+    server.send(400, "application/json", "{\"error\":\"invalid_json\"}");
+    return;
+  }
+  const char* action = doc["action"] | "";
+
+  if (strcmp(action, "set_alert_led") == 0 && doc["state"].is<bool>()) {
+    alertLedEnabled = doc["state"].as<bool>();
     digitalWrite(STATUS_LED, alertLedEnabled ? HIGH : LOW);
     server.send(200, "application/json", alertLedEnabled ? "{\"alert_led\":true}" : "{\"alert_led\":false}");
     return;
   }
-  if (body.indexOf("\"reset_minmax\"") >= 0) {
-    minTempC = isnan(lastTempC) ? 999.0f : lastTempC;
-    maxTempC = isnan(lastTempC) ? -999.0f : lastTempC;
+  if (strcmp(action, "reset_minmax") == 0) {
+    bool fresh = readingIsFresh();
+    minTempC = fresh ? lastTempC : 999.0f;
+    maxTempC = fresh ? lastTempC : -999.0f;
     server.send(200, "application/json", "{\"minmax_reset\":true}");
     return;
   }
@@ -317,8 +378,8 @@ void setup() {
   digitalWrite(STATUS_LED, LOW);
 
   dht.begin();
-  WiFi.setSleep(false);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   uint8_t tries = 0;
@@ -327,7 +388,7 @@ void setup() {
     tries++;
   }
 
-  configTime(GMT_OFFSET_SEC, DAYLIGHT_OFFSET_SEC, NTP_SERVER);
+  configTzTime(TZ_RULE, NTP_SERVER);
 
   const char* headers[] = {"Authorization"};
   server.collectHeaders(headers, 1);
@@ -335,6 +396,7 @@ void setup() {
   server.on("/", HTTP_GET, handleRoot);
   server.on("/api/health", HTTP_GET, handleHealth);
   server.on("/api/telemetry", HTTP_GET, handleTelemetry);
+  server.on("/api/history", HTTP_GET, handleHistory);
   server.on("/api/control", HTTP_POST, handleControl);
   server.begin();
 
@@ -349,6 +411,13 @@ void loop() {
       lastReconnect = millis();
       WiFi.reconnect();
     }
+  }
+
+  static bool ipPrinted = false;
+  if (!ipPrinted && WiFi.status() == WL_CONNECTED) {
+    ipPrinted = true;
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP());
   }
 
   server.handleClient();
